@@ -1,0 +1,70 @@
+name: Publish release assets
+# 两端构建完成后，把 Windows 与 Android 产物合并发布到同一个 Release。
+# 更新检查读的是 Releases API，因此必须发布为 Release 资产（不是 Actions artifact）。
+on:
+  workflow_run:
+    workflows: ["Build Windows desktop", "Build Android APK"]
+    types: [completed]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          version=$(python3 -c "import json;print(json.load(open('desktop/version.json'))['version'])")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "Resolved: v$version"
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: wb2api-windows-x64
+          path: out/windows
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download Android artifact
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: wb2api-android-arm64
+          path: out/android
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Collect assets
+        run: |
+          mkdir -p release
+          find out -type f \( -name '*.exe' -o -name '*.apk' -o -name '*.sha256' \) -exec cp -v {} release/ \;
+          echo "--- release 目录 ---"
+          ls -lh release/ || true
+
+      - name: Ensure tag exists
+        run: |
+          git tag -f "${{ steps.ver.outputs.tag }}" || true
+          git push -f origin "${{ steps.ver.outputs.tag }}" || true
+
+      - name: Publish to Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: wb2api ${{ steps.ver.outputs.version }}
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: false
+          files: release/*
+          body: |
+            自动构建产物（Windows x64 / Android arm64）。
+
+            - `wb2api-${{ steps.ver.outputs.version }}-windows-x64.exe`
+            - `wb2api-${{ steps.ver.outputs.version }}-android-arm64.apk`
+            - 同名 `.sha256` 校验文件
