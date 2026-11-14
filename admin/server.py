@@ -202,6 +202,9 @@ app.include_router(credits.router)
 # 用 API Key 自查额度的公开接口（/credits、/v1/credits），供客户端显示余额
 app.include_router(credit_balance.router)
 app.include_router(maintenance.router)
+# 备份文件的顶层导航下载（GET）：走会话 Cookie 鉴权，浏览器原生下载，
+# 不受「非用户手势」限制 —— 手机 WebView 上唯一可靠的下载方式。
+app.include_router(maintenance.download_router)
 from admin.routers import runtime_config
 app.include_router(runtime_config.router)
 app.include_router(growth.router)

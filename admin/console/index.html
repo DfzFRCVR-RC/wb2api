@@ -138,6 +138,13 @@
     .toast{ animation:toastIn .2s ease; }
     pre{ white-space:pre-wrap; word-break:break-all; }
     .bg-wb{ background:var(--brand-grad); }
+    /* 登录页浅色背景：与 static/login.html 一致，避免整屏绿色渐变 */
+    .login-light{ background:linear-gradient(180deg,#ffffff 0%,#f2fcfa 45%,#f7f8f9 100%); }
+    /* 下载兜底提示：blob 下载被浏览器拦截时，给用户一个可手动点击的入口 */
+    .download-fallback-tip{ position:fixed; left:50%; bottom:24px; transform:translateX(-50%); z-index:9999;
+      background:#1a1a1a; color:#fff; font-size:12.5px; padding:10px 16px; border-radius:10px;
+      box-shadow:0 6px 20px rgba(0,0,0,.22); max-width:calc(100vw - 32px); }
+    .download-fallback-tip a{ color:#7ee7c7; text-decoration:underline; margin-left:4px; }
     .text-wb{ color:var(--brand-ink); }
     .btn-primary{ background:#1a1a1a; color:#fff; transition:.15s; box-shadow:0 1px 2px rgba(15,23,42,.12); }
     .btn-primary:hover{ background:#333; }
@@ -765,7 +772,7 @@
 <div id="localBoot"><img src="/api/app/icon" alt=""/><p id="localBootStatus">正在打开本地工作台…</p><button type="button" onclick="WBDesktop.retryLocal()">重新连接</button></div>
 
 <!-- 登录 -->
-<div id="login" class="min-h-screen flex items-center justify-center bg-wb">
+<div id="login" class="min-h-screen flex items-center justify-center login-light">
   <div class="rounded-2xl w-full max-w-sm p-8 fade-in"
        style="background:var(--surface); box-shadow:var(--sh-2); border:1px solid var(--border)">
     <div class="text-center mb-6">
@@ -4591,7 +4598,13 @@ async function downloadText(filename, text, mime = "application/json") {
   a.href = url; a.download = filename;
   document.body.appendChild(a); a.click();
   document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  // 部分浏览器/WebView 会拦掉非用户手势触发的 blob 下载（此时毫无提示）。
+  // 用一个可见的兜底链接，让用户还能手动点一次，而不是「点了没反应」。
+  const tip = document.createElement("div");
+  tip.className = "download-fallback-tip";
+  tip.innerHTML = '若未开始下载，请<a href="' + url + '" download="' + esc(filename) + '">点此手动保存</a>';
+  document.body.appendChild(tip);
+  setTimeout(() => { URL.revokeObjectURL(url); tip.remove(); }, 60000);
 }
 
 /** 导出时间戳，形如 20260914-1530。 */

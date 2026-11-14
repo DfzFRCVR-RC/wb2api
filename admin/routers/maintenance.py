@@ -60,8 +60,12 @@ def update_info():
             "mysql_backup_command": "mysqldump --single-transaction --routines --triggers -h <数据库主机> -u <数据库用户> -p <数据库名> > workbuddy-backup.sql" if engine.dialect.name != "sqlite" else None}
 
 
-@router.post("/backup")
-def backup():
+def _make_backup_file() -> tuple[Path, str]:
+    """在线生成一份一致性备份，返回 (临时文件路径, 下载文件名)。
+
+    用 sqlite3 的 backup API 从**当前连接**逐页复制，服务全程可读写，
+    不锁库、不停服。调用方负责删除临时文件。
+    """
     if engine.dialect.name != "sqlite":
         raise HTTPException(409, "当前数据库不支持页面在线备份，请使用数据库管理工具或 mysqldump 完成一致性备份")
     fd, name = tempfile.mkstemp(prefix="workbuddy-backup-", suffix=".db")
@@ -75,11 +79,17 @@ def backup():
                 if target.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                     raise RuntimeError("backup integrity check failed")
         filename = "workbuddy-backup-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + ".db"
-        return FileResponse(path, media_type="application/octet-stream", filename=filename,
-                            headers={"Cache-Control": "no-store"}, background=BackgroundTask(path.unlink, missing_ok=True))
+        return path, filename
     except Exception:
         path.unlink(missing_ok=True)
         raise
+
+
+@router.post("/backup")
+def backup():
+    path, filename = _make_backup_file()
+    return FileResponse(path, media_type="application/octet-stream", filename=filename,
+                        headers={"Cache-Control": "no-store"}, background=BackgroundTask(path.unlink, missing_ok=True))
 
 
 #: 恢复校验要求的最小表集合 —— 上传文件必须长得像本系统的库，
@@ -221,3 +231,25 @@ def credit_events(account_id: int | None = None, source: str = "", kind: str = "
             "total": total, "page": page, "page_size": page_size, "importing": importing,
             "sources": [s for (s,) in db.query(CreditEvent.source).distinct().order_by(CreditEvent.source)],
             "accounts": [{"id": aid, "name": name} for aid, name in sorted(account_names.items())]}
+
+
+# ---------------------------------------------------------------------------
+# 顶层导航下载（独立 router：**不能**带 require_admin 路由级依赖）
+# ---------------------------------------------------------------------------
+# 背景：手机 WebView / 内置浏览器普遍拦掉「JS 拿 blob 再造 a.click()」这种
+# 非用户手势触发的下载（await 完 10MB 后手势已过期），表现为点了没反应。
+# 顶层导航由浏览器原生接管，不受该限制，但导航请求无法附加 X-Admin-Token 头，
+# 所以这里改成在函数内校验会话 Cookie（与 /admin 门禁同一套令牌）。
+download_router = APIRouter(prefix="/api/maintenance", tags=["maintenance"])
+
+
+@download_router.get("/backup/download")
+def backup_download(request: Request):
+    from admin.security import verify_admin_token
+
+    token = request.cookies.get("admin_session") or request.headers.get("X-Admin-Token")
+    verify_admin_token(token)  # 无效会话直接 401，且不生成备份文件
+    path, filename = _make_backup_file()
+    return FileResponse(path, media_type="application/octet-stream", filename=filename,
+                        headers={"Cache-Control": "no-store"},
+                        background=BackgroundTask(path.unlink, missing_ok=True))

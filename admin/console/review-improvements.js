@@ -114,7 +114,7 @@ window.WBReview = (() => {
         (data.error ? '<p class="maintenance-error">' + esc(data.error) + '</p>' : '') + '</section>' +
         '<section class="card maintenance-step"><div class="maintenance-step-head"><span class="maintenance-step-number">01</span><div><h2>备份数据</h2><p>升级前先保存一份数据库备份，便于恢复账号与配置。</p></div><span class="maintenance-db">' +
         esc(String(data.database || (data.backup_supported ? 'sqlite' : '数据库')).toUpperCase()) + '</span></div>' +
-        (data.backup_supported ? '<div class="maintenance-backup-actions"><button class="console-btn primary" onclick="WBReview.backup()"><i class="fa-solid fa-download" aria-hidden="true"></i>下载 SQLite 备份</button>' +
+        (data.backup_supported ? '<div class="maintenance-backup-actions"><button class="console-btn primary" onclick="WBReview.backup(event)"><i class="fa-solid fa-download" aria-hidden="true"></i>下载 SQLite 备份</button>' +
           '<button class="console-btn" onclick="WBReview.pickRestore()"><i class="fa-solid fa-clock-rotate-left" aria-hidden="true"></i>恢复备份</button>' +
           '<input type="file" id="restoreFileInput" accept=".db,application/octet-stream" hidden onchange="WBReview.confirmRestore(this)" /></div>' :
           '<p class="maintenance-backup-help">当前数据库请使用管理工具完成备份' + (data.mysql_backup_command ? '，也可以在终端使用以下命令。' : '。') + '</p>') +
@@ -135,15 +135,24 @@ window.WBReview = (() => {
       selectInstall(data.commands?.[installMethod] ? installMethod : data.commands?.docker ? 'docker' : 'linux');
     } catch (error) { if (mine === updateGeneration) panel.textContent = error.message; }
   }
-  async function backup() {
+  async function backup(ev) {
+    const btn = ev && ev.currentTarget ? ev.currentTarget : null;
+    const label = btn ? btn.innerHTML : '';
+    if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i>正在备份…'; }
     try {
-      const response = await api('/api/maintenance/backup', {method:'POST'});
-      if (!response.ok) { const result = await safeJson(response); throw new Error(result.data.detail || 'HTTP ' + response.status); }
-      const url = URL.createObjectURL(await response.blob());
-      const link = document.createElement('a'); link.href = url; link.download = 'wb2api-backup-' + new Date().toISOString().slice(0,10) + '.db';
-      document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url),60000);
+      // 顶层导航下载：浏览器跳到一个返回 attachment 的地址，由系统下载器接管。
+      // 这是唯一不受「非用户手势」限制的路径 —— 手机 WebView / 内置浏览器
+      // 普遍会拦掉 JS 拿 blob 再造 a.click() 的下载（await 完 10MB 后手势已过期）。
+      // 鉴权用会话 Cookie（顶层导航无法附带 X-Admin-Token 头）。
+      const url = '/api/maintenance/backup/download?ts=' + Date.now();
+      const a = document.createElement('a');
+      a.href = url; a.rel = 'noopener';
+      document.body.append(a); a.click(); a.remove();
+      toast('备份已开始下载；若浏览器询问保存位置，请选择本机目录', 'ok');
     } catch (error) { toast(error.message,'err'); }
+    finally { if (btn) { btn.disabled = false; btn.innerHTML = label; } }
   }
+
   function toggleCnSource() {
     const on = !!(document.getElementById('cnMirrorToggle')?.checked);
     document.querySelectorAll('[data-cn-panel]').forEach(panel => { panel.hidden = panel.dataset.cnPanel !== (on ? 'cn' : 'default'); });
