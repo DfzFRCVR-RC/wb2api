@@ -263,17 +263,46 @@
     }).then(function (r) {
       return r.text().then(function (t) {
         var d = {};
-        try { d = t ? JSON.parse(t) : {}; } catch (e) { d = { detail: t }; }
+        try { d = t ? JSON.parse(t) : {}; }
+        catch (e) {
+          // 不是 JSON（Cloudflare / nginx 的 5xx 错误页就是整页 HTML）。
+          // 不要把原文塞进 detail —— 它最终会被当成消息显示出来。
+          d = { detail: "服务暂时不可用（HTTP " + r.status + "），请稍后重试" };
+        }
         return { ok: r.ok, status: r.status, data: d, retryAfter:Number(r.headers.get('Retry-After')) || 0 };
       });
     });
   }
 
+  // 把服务端/中间层返回的东西变成**一句人话**。
+  //
+  // 2026-12-04 事故：源站回 502 时 Cloudflare 会把响应换成自己的错误页
+  // （整段 <!DOCTYPE html>...），这里原来 `return d` 原样返回，toast 于是
+  // 把一整页 HTML 糊到用户手机上。现在：
+  //   * 看起来像 HTML / 超长 / 含换行 → 只给一句「服务暂时不可用」；
+  //   * 只有真正的短句才透给用户。
+  function _looksLikeJunk(text) {
+    if (typeof text !== "string") return false;
+    var t = text.trim();
+    if (!t) return false;
+    if (t.charAt(0) === "<") return true;              // <!DOCTYPE / <html / <div
+    if (t.indexOf("<!DOCTYPE") >= 0) return true;
+    if (t.indexOf("<html") >= 0) return true;
+    if (/^(error code|\d{3})\s*[:\s]/i.test(t)) return true;  // "error code: 502"
+    if (t.length > 160) return true;                    // 一句话不会这么长
+    if (t.indexOf("\n") >= 0) return true;              // 多行基本是页面/堆栈
+    return false;
+  }
+
   function msgOf(data) {
     var d = data && data.detail;
     if (!d) return "操作失败，请稍后重试";
-    if (typeof d === "string") return d;
-    return d.message || "操作失败，请稍后重试";
+    if (typeof d === "string") {
+      return _looksLikeJunk(d) ? "服务暂时不可用，请稍后重试或刷新页面" : d;
+    }
+    var m = d.message;
+    if (typeof m === "string" && !_looksLikeJunk(m)) return m;
+    return "操作失败，请稍后重试";
   }
 
   var TOAST_ICON =

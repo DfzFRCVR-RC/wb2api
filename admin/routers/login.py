@@ -209,6 +209,20 @@ class VerifyIn(BaseModel):
     force: bool = False
 
 
+#: 业务错误统一用 **4xx**，绝不用 5xx。
+#:
+#: 为什么（2026-12-04 线上事故）：
+#:   `/api/join/send` 在「需要图形验证码 / 上游限流」时返回 502，本意是
+#:   「上游出错」。但请求要经过 Cloudflare —— **CF 会把源站的所有 5xx
+#:   换成自己的错误页**（`<title>ciyo.kdns.fr | 502: Bad gateway</title>`，
+#:   content-type 变成 text/html）。
+#:   前端 `JSON.parse` 失败后把整段 HTML 塞进 `detail`，`toast()` 又原样
+#:   当消息显示 → 用户手机上弹出一大坨 `<!DOCTYPE html>...`。
+#:   而 4xx 会被 CF 原样透传（429/400 实测都正常），所以业务错误一律 4xx。
+#:   真正的上游/网络故障同理走 4xx + 明确文案，反正 5xx 用户也看不到正文。
+BIZ_ERROR = 409
+
+
 def _fail(e: wb_login.WbLoginError, status: int = 400) -> HTTPException:
     detail = {"message": e.message, "step": e.step}
     # reason 透给前端做流程判断（如 need_captcha -> 自动切官方页面接力）
@@ -240,7 +254,7 @@ def _verify_and_store(sess, code: str, db: Session, account_id: Optional[int] = 
     try:
         result = wb_login.verify_sms(sess, code)
     except wb_login.WbLoginError as e:
-        raise _fail(e, 502)
+        raise _fail(e, BIZ_ERROR)
     out = _store_verified_credential(result["credential"], result["meta"] or {}, db, account_id=account_id)
     out["invitation"] = wb_login.try_bind_invitation(sess, result["credential"])
     return out
@@ -430,7 +444,7 @@ def login_start(_: bool = Depends(require_admin)):
         try:
             sess = wb_login.start_login()
         except wb_login.WbLoginError as e:
-            raise _fail(e, 502)
+            raise _fail(e, BIZ_ERROR)
     return {"sid": sess.sid, "auth_url": sess.plugin_auth_url}
 
 
@@ -465,7 +479,7 @@ def _send_guarded(body, ip):
                     _block_mobile(body.country_code + ":" + mobile, 300)
                 raise
     except wb_login.WbLoginError as error:
-        response = _fail(error, 400 if error.step in ("mobile", "session") else 502)
+        response = _fail(error, 400 if error.step in ("mobile", "session") else BIZ_ERROR)
         if error.step == "sms_send":
             key = body.country_code + ":" + (body.mobile or "")
             with _sms_lock:
@@ -475,7 +489,9 @@ def _send_guarded(body, ip):
             }
         raise response
     except wb_login.httpx.RequestError:
-        raise HTTPException(502, detail={"message": "短信发送结果未知，请稍后再试", "step": "sms_send"},
+        raise HTTPException(BIZ_ERROR,
+                            detail={"message": "短信发送结果未知，请稍后再试，或改用官方页面验证",
+                                    "step": "sms_send", "reason": "need_captcha"},
                             headers={"Retry-After": str(SMS_MIN_INTERVAL)}) from None
     return {"ok": True, "expires_in": out.get("expires_in", 60), "retry_after": SMS_MIN_INTERVAL}
 
@@ -494,7 +510,7 @@ def login_verify(
     try:
         sess = wb_login.get_session(body.sid)
     except wb_login.WbLoginError as e:
-        raise _fail(e, 502)
+        raise _fail(e, BIZ_ERROR)
 
     with _session_slot(sess, "verify"), _upstream_slot("verify"):
         out = _verify_and_store(sess, body.code, db, account_id=body.account_id)
@@ -735,8 +751,11 @@ def _upstream_slot(reason: str):
     class _Ctx:
         def __enter__(self_inner):
             if not wb_login.GATE.acquire():
+                # 429 而不是 503：并发排队是**正常的业务态**，不是服务器故障。
+                # 走 5xx 会被 Cloudflare 换成自己的错误页（见 BIZ_ERROR 的注释），
+                # 用户就看不到「稍后重试」这句话了。
                 raise HTTPException(
-                    status_code=503,
+                    status_code=429,
                     detail={"message": "当前登录人数较多，请稍后重试",
                             "step": "busy", "reason": reason},
                     headers={"Retry-After": "3"})
@@ -791,7 +810,7 @@ def join_start(body: JoinIn, request: Request):
         try:
             sess = wb_login.start_login()
         except wb_login.WbLoginError as e:
-            raise _fail(e, 502)
+            raise _fail(e, BIZ_ERROR)
     return {"sid": sess.sid}
 
 
@@ -815,7 +834,7 @@ def join_verify(body: JoinIn, request: Request, db: Session = Depends(get_db)):
     try:
         sess = wb_login.get_session(body.sid)
     except wb_login.WbLoginError as e:
-        raise _fail(e, 502)
+        raise _fail(e, BIZ_ERROR)
 
     with _session_slot(sess, "verify"), _upstream_slot("verify"):
         out = _verify_and_store(sess, body.sms_code, db)
@@ -857,7 +876,7 @@ def join_official_start(body: OfficialIn, request: Request):
         try:
             sess = wb_login.start_official_login()
         except wb_login.WbLoginError as e:
-            raise _fail(e, 502)
+            raise _fail(e, BIZ_ERROR)
     return {"sid": sess.sid, "auth_url": sess.plugin_auth_url}
 
 
@@ -877,7 +896,7 @@ def join_official_poll(body: OfficialIn, request: Request, db: Session = Depends
     try:
         sess = wb_login.get_session(body.sid)
     except wb_login.WbLoginError as e:
-        raise _fail(e, 502)
+        raise _fail(e, BIZ_ERROR)
 
     # 已成功过 -> 直接复用（幂等）
     with _try_session_slot(sess) as acquired:
@@ -904,7 +923,7 @@ def join_official_poll(body: OfficialIn, request: Request, db: Session = Depends
                 return {"done": False, "busy": True}
             raise
         except wb_login.WbLoginError as e:
-            raise _fail(e, 502)
+            raise _fail(e, BIZ_ERROR)
         if not token:
             return {"done": False}
 
@@ -918,7 +937,7 @@ def join_official_poll(body: OfficialIn, request: Request, db: Session = Depends
                 return {"done": False, "busy": True}
             raise
         except wb_login.WbLoginError as e:
-            raise _fail(e, 502)
+            raise _fail(e, BIZ_ERROR)
         sess.result_cache = dict(out)
         sess.consumed = True
         sess.consumed_at = time.time()
