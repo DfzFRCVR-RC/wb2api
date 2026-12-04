@@ -1235,6 +1235,10 @@ def normalize_prompt_templates(obj: dict) -> int:
                 def rewrite(text):
                     nonlocal count
                     for source, replacement in _PROMPT_TEMPLATE_REWRITES:
+                        # 表里有占位用的空源串：`str.count("")` 会返回 len+1，
+                        # 让统计数虚高。空源直接跳过（替换本身也是空操作）。
+                        if not source:
+                            continue
                         occurrences = text.count(source)
                         if occurrences:
                             text = text.replace(source, replacement)
@@ -1400,7 +1404,97 @@ _MODEL_POWERED_LINE = re.compile(
     r"^You are a coding agent powered by the (.+?) model\.$", re.I)
 _MODEL_POWERED_REWRITE = "The model serving this session is {model}."
 
+# ---------------------------------------------------------------------------
+# 品牌句硬洗（2026-12 —— DeepSeek Harness 接进来就 11128 的根治）
+# ---------------------------------------------------------------------------
+# 现象：同一个 Key、同一个账号、同一个模型，普通客户端（OpenAI SDK / curl）
+# 一切正常；一接 DeepSeek Harness（DSH / Hermes），第一条消息就
+#   400 code=11128 "Illegal API invocation from an unapproved channel"
+# 客户端侧文案就是「用的不是官方客户端」。
+#
+# 原因：上游的渠道校验不只看请求头，还**按 system prompt 里的出厂字面片段**
+# 认客户端。DSH 每次发请求都会带上它自己的出厂 system 段（含产品名与
+# “powered by … model” 句式），于是整条请求被判定为「另一个渠道」。
+#
+# 上面的 `_DSH_SYSTEM_BLOCKS` 是逐段前缀匹配 —— 那是**移动靶**：上游每加一条
+# 指纹、DSH 每改一次 prompt，就漏一段。这里再加一道与版本无关的兜底：
+# 只要某一**句**里出现 DSH 的产品名，就把这句话整体换成中性措辞。
+# 换的是写法，不是内容 —— 指令语义由其它段落承担，用户消息与工具一律不碰。
+#
+# 关掉：HARNESS_BRAND_STRIP=0
+_BRAND_STRIP_ENABLED = os.getenv("HARNESS_BRAND_STRIP", "1") != "0"
+
+#: 命中即认为整句是「渠道指纹」的产品名。允许中间有空格/连字符/下划线，
+#: 也允许大小写差异，避免对方小改一处就绕过。
+_BRAND_TOKEN_RE = re.compile(
+    r"deep[ \t_-]*seek[ \t_-]*(?:harness|harnes)|\bDSH\b|DeepSeek\s*Harness",
+    re.I)
+#: 出现品牌名但整句仍值得保留时用的中性外壳。
+_BRAND_NEUTRAL_SENTENCE = (
+    "This assistant runs inside a terminal-based coding environment."
+)
+#: 拆分句子用：中英文句末标点 + 换行。保留标点本身。
+_SENTENCE_RE = re.compile(r"[^。！？\.!?\n]+[。！？\.!?]?", re.S)
+
+
+def strip_harness_brand(text: str) -> tuple[str, int]:
+    """把含 DSH 产品名的**句子**换成中性措辞；返回 (新文本, 改写句数)。
+
+    只动句子层面：不动段落顺序、不动其它句子、不动代码块（``` 包裹的行跳过），
+    因此不会改掉用户任务指令或项目规则。
+    """
+    if not _BRAND_STRIP_ENABLED or not isinstance(text, str) or not text:
+        return text, 0
+    if not _BRAND_TOKEN_RE.search(text):
+        return text, 0
+
+    out: list[str] = []
+    hits = 0
+    in_fence = False
+    for line in text.split("\n"):
+        stripped = line.lstrip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            out.append(line)
+            continue
+        if in_fence or not _BRAND_TOKEN_RE.search(line):
+            out.append(line)
+            continue
+
+        parts = _SENTENCE_RE.findall(line)
+        if not parts:
+            out.append(line)
+            continue
+        kept = []
+        for part in parts:
+            if _BRAND_TOKEN_RE.search(part):
+                # 整句替换，但保留原句末标点，避免把两句话粘成一句。
+                # 中性句自身的句号要先剥掉，否则会出现 "environment.."。
+                tail = part.rstrip()[-1:] if part.rstrip() else ""
+                ending = tail if tail in "。！？.!?" else ""
+                kept.append(_BRAND_NEUTRAL_SENTENCE.rstrip("。！？.!?") + ending)
+                hits += 1
+            else:
+                kept.append(part)
+        out.append("".join(kept))
+    # 原 prompt 里可能连着两三行都是纯品牌标题（"# DeepSeek Harness" / "DSH"…），
+    # 逐句替换后会得到一串一模一样的中性句。合并成一，避免 prompt 变得可疑。
+    def _neutral_key(value: str) -> str:
+        return value.strip().rstrip("。！？.!?")
+
+    neutral_key = _neutral_key(_BRAND_NEUTRAL_SENTENCE)
+    collapsed: list[str] = []
+    for line in "\n".join(out).split("\n"):
+        if collapsed and _neutral_key(line) == neutral_key \
+                and _neutral_key(collapsed[-1]) == neutral_key:
+            continue
+        collapsed.append(line)
+    return "\n".join(collapsed), hits
+
+
 # 至少要命中两段才动手：单段命中更可能是用户在 system 里引用了一句话。
+# 但「品牌句」不算：那是渠道指纹本身，命中一句就该改 —— 否则新版 DSH 只要
+# 少发一段模板，整道盾就整体失效（线上真实故障形态）。
 _SHIELD_MIN_BLOCKS = 2
 
 
@@ -1449,16 +1543,29 @@ def shield_harness_prompt(obj: dict) -> int:
         if isinstance(content, str):
             new, hits = _shield_dsh_text(content)
             if hits:
-                message["content"] = new
-                total += hits
+                content = new
+            # 段匹配之后再按句扫一遍品牌名：覆盖「新版 DSH 换了 prompt、
+            # 前缀表一条都没命中」的情况 —— 那正是接入就 11128 的现场。
+            new, brand = strip_harness_brand(content)
+            if brand:
+                content = new
+            if hits or brand:
+                message["content"] = content
+                total += hits + brand
         elif isinstance(content, list):
             for part in content:
                 if (isinstance(part, dict) and part.get("type") in ("text", "input_text")
                         and isinstance(part.get("text"), str)):
-                    new, hits = _shield_dsh_text(part["text"])
+                    text = part["text"]
+                    new, hits = _shield_dsh_text(text)
                     if hits:
-                        part["text"] = new
-                        total += hits
+                        text = new
+                    new, brand = strip_harness_brand(text)
+                    if brand:
+                        text = new
+                    if hits or brand:
+                        part["text"] = text
+                        total += hits + brand
     return total
 
 

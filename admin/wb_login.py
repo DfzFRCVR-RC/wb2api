@@ -689,8 +689,19 @@ def _send_sms_locked(sess: PhoneLoginSession, mobile: str, country_code: str) ->
                                "X-TOA-LANG": "zh-CN"}))
     obj = _upstream_json(r)
     if obj.get("errCode"):
-        raise WbLoginError(str(obj.get("errMessage") or "发送验证码失败"),
-                           step="sms_send", upstream=obj)
+        message = str(obj.get("errMessage") or "发送验证码失败")
+        # E0010516「操作过于频繁」不是「这个号发太多」，而是**本服务出口**被上游
+        # 整体限流（实测：全新手机号、全新会话、换 UA 都一样报它）。
+        # 纯协议下无解 —— 但用户并不是没法注册：`/api/open` 的「官方页面接力」
+        # 让用户自己在官方页面完成登录，不经过我们的发码接口，完全不受这条限流影响。
+        # 因此把它标成 need_captcha，前端会**自动**切到接力模式，而不是把用户
+        # 堵死在「发送失败」上。
+        if str(obj.get("errCode")).upper() in ("E0010516", "E0010517") or \
+                any(word in message for word in ("频繁", "频率", "限制")):
+            raise WbLoginError(
+                "服务端发码通道被上游限流，已自动切换到官方页面验证",
+                step="sms_send", reason="need_captcha", upstream=obj)
+        raise WbLoginError(message, step="sms_send", upstream=obj)
 
     token = obj.get("state_token")
     if not token:

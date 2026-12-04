@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from datetime import datetime
@@ -47,18 +48,52 @@ router = APIRouter(prefix="/api/login", tags=["login"])
 #: 自助注册用的公开路由（不需要后台登录态、也不需要邀请码）。
 public_router = APIRouter(tags=["join"])
 
-#: 同一出口 IP、同一手机号两次发码的最小间隔（秒）。
-SMS_MIN_INTERVAL = 60
-#: 同一 IP 每小时最多发码次数（防有人拿我们的出口 IP 刷短信）。
-SMS_MAX_PER_HOUR = 10
+# ---------------------------------------------------------------------------
+# 发码节流（多人分发的关键）
+# ---------------------------------------------------------------------------
+# 旧实现有三道**全局串行**的闸，它们让「把 /join 发给很多人」根本不可用：
+#
+#   1. `_sms_exit_last + SMS_MIN_INTERVAL`：上一个请求之后 60 秒的**全局**冷却。
+#      A 发完码，B 哪怕换个号、换个 IP，也要干等 60 秒 —— 这正是
+#      「上一个人注册完，下一个人还没过 180 秒」的直接原因。
+#   2. `_sms_exit_hits` 的每小时 10 次**全局**上限：一小时内第 11 个注册者
+#      直接吃 429，和他用哪个号、从哪来都无关。
+#   3. `_sms_exit_blocked_until`：只要有一个号码被上游要求图形验证码，
+#      就给**所有人**上 5 分钟全局锁 —— 一个人的风控惩罚全场。
+#
+# 现在改成「按号 + 按 IP」两个维度各自独立计数，出口维度默认不设限：
+# 并发/接力的多个注册者互不阻塞，单个人刷号仍然被按号、按 IP 拦住。
+#
+# 需要收紧时改环境变量即可，不必改代码：
+#   ADMIN_SMS_MIN_INTERVAL       同一手机号两次发码最小间隔（秒，默认 60）
+#   ADMIN_SMS_MAX_PER_HOUR       同一 IP 每小时最多发码次数（默认 10）
+#   ADMIN_SMS_EXIT_MIN_INTERVAL  出口整体最小间隔（秒，默认 0 = 不设限）
+#   ADMIN_SMS_EXIT_MAX_PER_HOUR  出口整体每小时上限（默认 0 = 不设限）
+def _env_int(name: str, default: int) -> int:
+    try:
+        return max(0, int(os.getenv(name, str(default)) or default))
+    except (TypeError, ValueError):
+        return default
+
+
+#: 同一手机号两次发码的最小间隔（秒）。防单号轰炸的唯一必要闸。
+SMS_MIN_INTERVAL = _env_int("ADMIN_SMS_MIN_INTERVAL", 60)
+#: 同一客户端 IP 每小时最多发码次数。
+SMS_MAX_PER_HOUR = _env_int("ADMIN_SMS_MAX_PER_HOUR", 10)
+#: 出口整体最小间隔（秒）。**默认 0** —— 多人分发时不能有全局串行冷却。
+SMS_EXIT_MIN_INTERVAL = _env_int("ADMIN_SMS_EXIT_MIN_INTERVAL", 0)
+#: 出口整体每小时上限。**默认 0 = 不限** —— 限流交给按号 + 按 IP。
+SMS_EXIT_MAX_PER_HOUR = _env_int("ADMIN_SMS_EXIT_MAX_PER_HOUR", 0)
 
 #: 发码节流表。
 #:   ip -> [时间戳...]        按小时封顶
-#:   mobile -> 上次发码时间戳  按号码 60s 间隔
+#:   mobile -> 上次发码时间戳  按号码 SMS_MIN_INTERVAL 间隔
 #:
 # The upstream observes our shared egress IP, including failed requests.
 _sms_log: dict[str, list[float]] = {}
 _sms_mobile_last: dict[str, float] = {}
+#: 被上游要求图形验证码的号码 -> 冷却截止时间。**只影响该号码**，不波及其他注册者。
+_sms_mobile_blocked_until: dict[str, float] = {}
 #: FastAPI 的同步端点跑在线程池里，节流表会被并发读写 —— 必须加锁。
 _sms_lock = threading.Lock()
 _sms_exit_last = 0.0
@@ -69,23 +104,30 @@ _sms_exit_hits: list[float] = []
 def _check_sms_quota(ip: str, mobile: str = "") -> None:
     """发码节流。超限直接 429。
 
-    * `mobile` 非空时按号码限 60 秒间隔；
-    * 所有客户端共用出口的最小间隔和每小时上限，失败请求也占配额；
-    * 任意情况下按客户端 IP 限每小时 `SMS_MAX_PER_HOUR` 次。
+    判定顺序（**按号 → 按 IP → 出口**，前两个是真正的防线）：
+
+    * `mobile` 非空时按号码限 `SMS_MIN_INTERVAL` 秒间隔（默认 60）；
+      被上游要求过图形验证码的号码还会被单独冷却，**不牵连别人**；
+    * 按客户端 IP 限每小时 `SMS_MAX_PER_HOUR` 次（默认 10）；
+    * 出口维度默认**不设限**（两个环境变量都是 0）—— 多人分发时不能有
+      全局串行冷却，否则后一个注册者会被前一个白白挡住。
+
+    配额在**全部校验通过后立刻**记账（失败请求也占配额），避免拿到配额后
+    上游超时导致同一号被连发。
     """
     global _sms_exit_last
     now = time.time()
     with _sms_lock:
-        _sms_exit_hits[:] = [stamp for stamp in _sms_exit_hits if now - stamp < 3600]
-        if len(_sms_exit_hits) >= SMS_MAX_PER_HOUR:
-            wait = max(1, int(3600 - (now - _sms_exit_hits[0])) + 1)
-            raise HTTPException(429, "短信出口本小时配额已用完，请稍后重试", headers={"Retry-After": str(wait)})
-        wait = max(_sms_exit_last + SMS_MIN_INTERVAL, _sms_exit_blocked_until) - now
-        if wait > 0:
-            seconds = int(wait) + 1
-            raise HTTPException(429, detail=f"短信出口保护中，请 {seconds} 秒后再试",
-                                headers={"Retry-After": str(seconds)})
+        # ---- 1. 按号：最小间隔 + 单号风控冷却 ----
         if mobile:
+            blocked = _sms_mobile_blocked_until.get(mobile, 0.0)
+            if blocked > now:
+                seconds = int(blocked - now) + 1
+                raise HTTPException(
+                    status_code=429,
+                    detail={"message": f"该手机号触发上游安全验证，请 {seconds} 秒后再试，或换一个手机号",
+                            "step": "sms_send", "reason": "need_captcha"},
+                    headers={"Retry-After": str(seconds)})
             last = _sms_mobile_last.get(mobile, 0.0)
             if last and (now - last) < SMS_MIN_INTERVAL:
                 wait = int(SMS_MIN_INTERVAL - (now - last)) + 1
@@ -94,22 +136,58 @@ def _check_sms_quota(ip: str, mobile: str = "") -> None:
                     detail=f"该手机号发送过于频繁，请 {wait} 秒后再试",
                     headers={"Retry-After": str(wait)})
 
+        # ---- 2. 按 IP：每小时上限 ----
         hits = [t for t in _sms_log.get(ip, []) if now - t < 3600]
-        if len(hits) >= SMS_MAX_PER_HOUR:
+        if SMS_MAX_PER_HOUR and len(hits) >= SMS_MAX_PER_HOUR:
+            wait = max(1, int(3600 - (now - hits[0])) + 1)
             raise HTTPException(status_code=429,
-                                detail="本小时发送次数已达上限，请稍后再试")
+                                detail=f"本网络本小时发送次数已达上限，请 {wait} 秒后再试",
+                                headers={"Retry-After": str(wait)})
+
+        # ---- 3. 出口维度：默认关闭，配置后才生效 ----
+        _sms_exit_hits[:] = [stamp for stamp in _sms_exit_hits if now - stamp < 3600]
+        if SMS_EXIT_MAX_PER_HOUR and len(_sms_exit_hits) >= SMS_EXIT_MAX_PER_HOUR:
+            wait = max(1, int(3600 - (now - _sms_exit_hits[0])) + 1)
+            raise HTTPException(429, "短信出口本小时配额已用完，请稍后重试",
+                                headers={"Retry-After": str(wait)})
+        if SMS_EXIT_MIN_INTERVAL:
+            wait = max(_sms_exit_last + SMS_EXIT_MIN_INTERVAL, _sms_exit_blocked_until) - now
+            if wait > 0:
+                seconds = int(wait) + 1
+                raise HTTPException(429, detail=f"短信出口保护中，请 {seconds} 秒后再试",
+                                    headers={"Retry-After": str(seconds)})
+
+        # ---- 记账（全部校验通过之后）----
         hits.append(now)
         _sms_log[ip] = hits
         if mobile:
             _sms_mobile_last[mobile] = now
         _sms_exit_last = now
         _sms_exit_hits.append(now)
+
+        # 清理过期键
         for key in list(_sms_log):
             if not any(now - stamp < 3600 for stamp in _sms_log[key]):
                 del _sms_log[key]
         for key, stamp in list(_sms_mobile_last.items()):
             if now - stamp > 3600:
                 del _sms_mobile_last[key]
+        for key, until in list(_sms_mobile_blocked_until.items()):
+            if until <= now:
+                del _sms_mobile_blocked_until[key]
+
+
+def _block_mobile(mobile: str, seconds: int = 300) -> None:
+    """把「被上游要求图形验证码」的惩罚**只加在该号码上**。
+
+    旧实现写的是全局的 `_sms_exit_blocked_until`，后果是一个人被风控、
+    所有正在注册的人一起等 5 分钟。多人分发场景下这是灾难性的。
+    """
+    if not mobile:
+        return
+    with _sms_lock:
+        _sms_mobile_blocked_until[mobile] = time.time() + seconds
+
 
 
 class StartOut(BaseModel):
@@ -378,14 +456,23 @@ def _send_guarded(body, ip):
             try:
                 out = wb_login.send_sms(sess, mobile, body.country_code)
             except wb_login.WbLoginError as error:
-                if error.reason == "need_captcha" or any(word in error.message.lower() for word in ("频繁", "限制", "rate", "频率")):
-                    with _sms_lock:
-                        _sms_exit_blocked_until = time.time() + 300
+                # 风控惩罚只落在**这个号码**上，不再给全场加锁：
+                # 旧实现写全局的 `_sms_exit_blocked_until`，一个人被上游要求
+                # 图形验证码，所有正在注册的人一起等 5 分钟。
+                if error.reason == "need_captcha" or any(
+                        word in error.message.lower()
+                        for word in ("频繁", "限制", "rate", "频率")):
+                    _block_mobile(body.country_code + ":" + mobile, 300)
                 raise
     except wb_login.WbLoginError as error:
         response = _fail(error, 400 if error.step in ("mobile", "session") else 502)
         if error.step == "sms_send":
-            response.headers = {"Retry-After": str(max(SMS_MIN_INTERVAL, int(_sms_exit_blocked_until - time.time()) + 1))}
+            key = body.country_code + ":" + (body.mobile or "")
+            with _sms_lock:
+                until = _sms_mobile_blocked_until.get(key, 0.0)
+            response.headers = {
+                "Retry-After": str(max(SMS_MIN_INTERVAL, int(until - time.time()) + 1))
+            }
         raise response
     except wb_login.httpx.RequestError:
         raise HTTPException(502, detail={"message": "短信发送结果未知，请稍后再试", "step": "sms_send"},
